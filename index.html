@@ -185,7 +185,7 @@ function defaultData(){
       c('Sağlık','💊',COLORS[4]), c('Giyim','👕',COLORS[8]), c('Diğer','📦',COLORS[9])
     ],
     incomeCats: defaultIncomeCats(),
-    expenses:[], goals:[], contributions:[], incomes:[], poolOpening:0, carryDeficits:true
+    expenses:[], goals:[], contributions:[], incomes:[], poolOpening:0, carryDeficits:true, scenario:[]
   };
 }
 let D;
@@ -195,6 +195,7 @@ function migrate(){
   if (!Array.isArray(D.incomeCats) || !D.incomeCats.length) D.incomeCats = defaultIncomeCats();
   D.incomes = D.incomes || []; D.poolOpening = Number(D.poolOpening) || 0;
   if (D.carryDeficits === undefined) D.carryDeficits = true;
+  if (!Array.isArray(D.scenario)) D.scenario = [];
 }
 migrate();
 function save(){ localStorage.setItem(KEY, JSON.stringify(D)); }
@@ -553,6 +554,14 @@ function renderPool(){
       <button class="btn sec" onclick="contribForm(null,null,false)">→ Hedefe aktar</button></div>
     <button class="btn sec" style="margin-top:8px" onclick="expenseForm(null,'pool')">− Kasadan harcama</button></div>`;
 
+  // senaryo özeti
+  const sc = scenarioCalc();
+  html += `<div class="card" onclick="scenarioSheet()" style="cursor:pointer"><h2>🧪 Senaryo<span class="link">${D.scenario.length ? 'Aç ›' : 'Dene ›'}</span></h2>
+    ${D.scenario.length
+      ? `<div class="row"><span class="small muted">${D.scenario.length} deneme · gerçek verilere dokunmaz</span><span class="small muted">Sonra toplam kasa</span></div>
+         <div class="row"><span></span><b class="num ${sc.after.total<0?'neg':''}" style="font-size:20px">${fmt(sc.after.total)}</b></div>`
+      : `<div class="small muted">"Kasadan hedefe şu kadar aktarsam ne olur?" gibi denemeleri gerçek verilere dokunmadan dene.</div>`}</div>`;
+
   // Bölüm 1
   html += `<div class="card"><h2>💰 Gelir & birikim · ${periodLabel(curYM)}<button class="link" onclick="openingForm()">Açılış ${fmt(D.poolOpening)} ✎</button></h2>
     <div class="kv"><span>Gelir</span><b class="num pos">${signed(ps.income)}</b></div>
@@ -905,6 +914,93 @@ function incomeForm(id){
     toast(inc ? 'Güncellendi' : `${fmt(amount)} kasaya eklendi`);
   };
   if (inc) $('#iDel').onclick = () => { if (confirm('Bu gelir silinsin mi?')) { D.incomes = D.incomes.filter(x => x.id !== id); save(); closeSheet(); render(); toast('Silindi'); } };
+}
+
+/* ---------- Senaryo (ne olur?) ----------
+   D.scenario: [{id, kind:'transfer'|'income'|'expense', src:'pool'|'carry', goalId, amount}]
+   Gerçek hesaplamalara hiç katılmaz; yalnızca öncesi/sonrası gösterilir. */
+function scenarioCalc(){
+  const before = {pool: incomeBalance(), carry: carryBalance()};
+  const after = {...before}, goals = {};
+  D.goals.forEach(g => goals[g.id] = {before: goalSaved(g), after: goalSaved(g)});
+  D.scenario.forEach(x => {
+    const sign = x.kind === 'income' ? 1 : -1;
+    after[x.src] += sign * x.amount;
+    if (x.kind === 'transfer' && goals[x.goalId]) goals[x.goalId].after += x.amount;
+  });
+  before.total = before.pool + before.carry; after.total = after.pool + after.carry;
+  return {before, after, goals};
+}
+function scenarioSheet(){
+  let kind = scenarioSheet.kind || 'transfer', src = scenarioSheet.src || 'pool';
+  let gid = D.goals.some(g => g.id === scenarioSheet.gid) ? scenarioSheet.gid : D.goals[0]?.id;
+  const sc = scenarioCalc(), SN = {pool:'💰 Gelir & birikim', carry:'📈 Bütçe artanları'};
+  const delta = (a, b) => { const d = b - a; return d ? `<span class="small ${d<0?'neg':'pos'}">${signed(d)}</span>` : ''; };
+  const row = (label, a, b, bold) => `<span${bold?' style="font-weight:650"':''}>${label}</span><span class="num r muted">${fmt(a)}</span>
+    <span class="r"><b class="num ${b<0?'neg':''}">${fmt(b)}</b><br>${delta(a,b)}</span>`;
+  const kindName = {transfer:'Hedefe aktar', income:'Gelir gelse', expense:'Harcasam'};
+  const itemText = x => x.kind === 'transfer'
+    ? `${esc((D.goals.find(g => g.id === x.goalId)||{emoji:'🎯'}).emoji)} ${esc((D.goals.find(g => g.id === x.goalId)||{name:'Silinmiş hedef'}).name)} ← ${SN[x.src]}`
+    : `${kindName[x.kind]} · ${SN[x.src]}`;
+
+  const touched = D.goals.filter(g => sc.goals[g.id].after !== sc.goals[g.id].before);
+  const negs = ['pool','carry'].filter(k => sc.after[k] < 0 && sc.before[k] >= 0);
+
+  openSheet(`<h3>🧪 Senaryo</h3>
+    <div class="small muted" style="margin:-8px 0 12px">Buradaki denemeler gerçek verilerini, bakiyelerini ve hedeflerini değiştirmez.</div>
+    <div class="seg" id="zKind">${Object.entries(kindName).map(([k,l]) => `<button data-s="${k}" class="${k===kind?'on':''}">${l}</button>`).join('')}</div>
+    <input class="amount" id="zAmt" inputmode="decimal" placeholder="0" style="margin-top:10px">
+    <label>${kind === 'income' ? 'Hangi bölüme?' : 'Hangi bölümden?'}</label>
+    <div class="seg" id="zSrc">${['pool','carry'].map(k => `<button data-s="${k}" class="${k===src?'on':''}">${SN[k]}<br><span class="small num">${fmt(sc.after[k],{dec:0})}</span></button>`).join('')}</div>
+    ${kind === 'transfer' ? (D.goals.length
+      ? `<label>Hedef</label><div class="chips" id="zGoals">${D.goals.map(g => `<button class="chip ${g.id===gid?'on':''}" data-id="${g.id}">${esc(g.emoji||'🎯')} ${esc(g.name)}</button>`).join('')}</div>`
+      : `<div class="small neg" style="margin-top:8px">Önce Hedefler'den bir hedef oluştur.</div>`) : ''}
+    <div class="actions"><button class="btn" id="zAdd">+ Senaryoya ekle</button></div>
+
+    ${D.scenario.length ? `
+    <label style="margin-top:18px">Denemeler</label>
+    <ul class="list">${D.scenario.map(x => `<li style="padding:8px 0"><div class="grow small">${itemText(x)}</div>
+      <b class="num small ${x.kind==='income'?'pos':''}">${signed(x.kind==='income' ? x.amount : -x.amount)}</b>
+      <button class="icon-btn" onclick="scenarioDel('${x.id}')" aria-label="Sil">✕</button></li>`).join('')}</ul>
+
+    <label style="margin-top:14px">Sonuç</label>
+    ${negs.length ? `<div class="small neg" style="margin:4px 0 8px">⚠️ ${negs.map(k => SN[k]).join(' ve ')} ekside kalır.</div>` : ''}
+    <div class="cmp"><span class="h">Kasa</span><span class="h r">Şimdi</span><span class="h r">Sonra</span>
+      ${row(SN.pool, sc.before.pool, sc.after.pool)}${row(SN.carry, sc.before.carry, sc.after.carry)}${row('Toplam', sc.before.total, sc.after.total, true)}</div>
+    ${touched.length ? `<div class="cmp" style="margin-top:14px"><span class="h">Hedef</span><span class="h r">Şimdi</span><span class="h r">Sonra</span>
+      ${touched.map(g => { const a = sc.goals[g.id].before, b = sc.goals[g.id].after, pct = g.target ? Math.round(b/g.target*100) : 0;
+        const left = Math.max(0, g.target - b), m = monthsUntil(g.deadline);
+        return row(`${esc(g.emoji||'🎯')} ${esc(g.name)}<br><span class="small muted">%${pct}${b >= g.target ? ' · 🎉 tamamlanır' : g.deadline && m > 0 ? ` · ayda ${fmt(Math.ceil(left/m))}` : ` · ${fmt(left)} kalır`}</span>`, a, b); }).join('')}</div>` : ''}
+    <div class="actions"><button class="btn sec" id="zApply">✓ Gerçeğe uygula</button><button class="btn danger" id="zClear">Senaryoyu temizle</button></div>`
+    : `<div class="empty">Henüz deneme yok.</div>`}
+    <div class="actions"><button class="btn sec" onclick="closeSheet()">Kapat</button></div>`);
+
+  const reopen = () => { scenarioSheet.kind = kind; scenarioSheet.src = src; scenarioSheet.gid = gid; scenarioSheet(); };
+  bindSeg('zKind', v => { kind = v; reopen(); });
+  bindSeg('zSrc', v => src = v);
+  if ($('#zGoals')) $('#zGoals').onclick = ev => { const b = ev.target.closest('.chip'); if (!b) return; gid = b.dataset.id;
+    $('#zGoals').querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b)); };
+  $('#zAdd').onclick = () => {
+    const amount = parseAmt($('#zAmt').value); if (!(amount > 0)) return toast('Geçerli bir tutar gir');
+    if (kind === 'transfer' && !gid) return toast('Önce bir hedef oluştur');
+    D.scenario.push({id:uid(), kind, src, amount, ...(kind === 'transfer' ? {goalId:gid} : {})});
+    save(); render(); reopen();
+  };
+  if ($('#zClear')) $('#zClear').onclick = () => { if (confirm('Tüm denemeler silinsin mi?')) { D.scenario = []; save(); render(); reopen(); } };
+  if ($('#zApply')) $('#zApply').onclick = scenarioApply;
+}
+function scenarioDel(id){ D.scenario = D.scenario.filter(x => x.id !== id); save(); render(); scenarioSheet(); }
+function scenarioApply(){
+  const n = D.scenario.length;
+  if (!confirm(`${n} deneme bugünün tarihiyle gerçek kayıt olarak eklenecek. Gelir ve harcamalar "Diğer" kategorisine yazılır, sonradan düzenleyebilirsin. Devam?`)) return;
+  const date = todayStr(), now = Date.now(), note = 'Senaryodan';
+  const otherCat = (list) => (list.find(c => c.name === 'Diğer') || list[list.length-1]).id;
+  D.scenario.forEach((x, i) => {
+    if (x.kind === 'transfer' && D.goals.some(g => g.id === x.goalId)) D.contributions.push({id:uid(), goalId:x.goalId, amount:x.amount, date, note, source:x.src});
+    else if (x.kind === 'income') D.incomes.push({id:uid(), created:now+i, amount:x.amount, date, categoryId:otherCat(D.incomeCats), note});
+    else if (x.kind === 'expense') D.expenses.push({id:uid(), created:now+i, amount:x.amount, date, categoryId:otherCat(D.categories), note, source:x.src});
+  });
+  D.scenario = []; save(); closeSheet(); curYM = curPeriod(); selDay = date; render(); toast(`${n} kayıt eklendi`);
 }
 
 function openingForm(){
