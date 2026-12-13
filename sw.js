@@ -1,5 +1,5 @@
 // Bağlantı varken hep en yeni sürüm alınır (network-first), yoksa önbellekten açılır.
-const CACHE = 'budget-v7';
+const CACHE = 'budget-v8';
 const FILES = ['./', 'index.html', 'manifest.json', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {

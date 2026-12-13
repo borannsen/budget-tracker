@@ -196,6 +196,8 @@ function migrate(){
   D.incomes = D.incomes || []; D.poolOpening = Number(D.poolOpening) || 0;
   if (D.carryDeficits === undefined) D.carryDeficits = true;
   if (!Array.isArray(D.scenario)) D.scenario = [];
+  if (!Array.isArray(D.compExclude)) D.compExclude = [];
+  if (D.compTarget === undefined) D.compTarget = null;
 }
 migrate();
 function save(){ localStorage.setItem(KEY, JSON.stringify(D)); }
@@ -400,14 +402,20 @@ function renderHome(){
   if (s.status === 'past'){ headline = `<span class="${over?'neg':'pos'}">${signed(s.remaining)}</span>`; sub = over ? `${term()} bütçe aşımıyla kapandı` : `${term()} sonu artan`; }
   else { headline = `<span class="${over?'neg':''}">${fmt(s.remaining)}</span>`; sub = over ? 'Bütçe aşıldı' : 'Kalan bütçe'; }
 
-  let html = backupBanner() + `<div class="card">
+  const canComp = s.status === 'current' && s.budget > 0;
+  const comp = canComp && D.compMode, cp = canComp ? compPlan(s) : null;
+  let html = backupBanner();
+  if (canComp) html += `<div class="seg" id="modeSeg" style="margin-top:12px"><button class="${comp?'':'on'}" onclick="setCompMode(false)">Normal</button>
+    <button class="${comp?'on':''}" onclick="setCompMode(true)">Telafi modu${cp.T > 0 && !comp ? ` <span class="neg small">● ${fmt(cp.T,{dec:0})}</span>` : ''}</button></div>`;
+  html += `<div class="card">
     <h2>${sub}<button class="link" onclick="budgetForm()">Bütçe: ${fmt(s.budget)} ✎</button></h2>
     <div class="big">${headline}</div>
     <div class="bar ${over?'over':''}" style="margin:12px 0 6px"><i style="width:${pct}%"></i></div>
     <div class="row small muted"><span>Harcanan ${fmt(s.spent)}${s.saved ? ` · Birikim ${fmt(s.saved)}` : ''}</span><span>%${Math.round(pct)}</span></div>
   </div>`;
 
-  if (s.status === 'current' && s.budget){
+  if (comp) html += compCard(s, cp);
+  else if (s.status === 'current' && s.budget){
     const proj = s.projected, dd = s.daily - s.base;
     html += `<div class="grid2">
       <div class="card stat" style="margin:0"><div class="l">Günlük limit (${s.daysLeft} gün kaldı)</div><div class="v num ${s.daily<0?'neg':''}">${fmt(Math.max(s.daily,0))}</div>
@@ -423,13 +431,14 @@ function renderHome(){
 
   // day card
   const dayExps = expensesIn(curYM).filter(e => e.date === selDay).sort((a,b) => (a.created||0) - (b.created||0));
-  const daySpent = sum(dayExps.filter(e => !isPool(e))), dayPool = sum(dayExps.filter(isPool)), dayDiff = s.base - daySpent;
+  const dayPlan = comp && selDay >= todayStr() ? Math.max(cp.daily, 0) : s.base;
+  const daySpent = sum(dayExps.filter(e => !isPool(e))), dayPool = sum(dayExps.filter(isPool)), dayDiff = dayPlan - daySpent;
   html += `<div class="card"><div class="daynav">
       <button class="icon-btn" onclick="shiftDay(-1)" aria-label="Önceki gün">‹</button>
       <div class="lbl">${dayLabel(selDay)}${selDay > todayStr() ? ' <span class="small muted">(gelecek)</span>' : ''}<input type="date" value="${selDay}" onchange="setDay(this.value)" aria-label="Gün seç"></div>
       <button class="icon-btn" onclick="shiftDay(1)" aria-label="Sonraki gün">›</button></div>
     <div class="row"><div><div class="small muted">Gün toplamı (bütçe)</div><div class="big" style="font-size:26px">${fmt(daySpent)}</div>${dayPool ? `<div class="small muted">+ Kasadan ${fmt(dayPool)}</div>` : ''}</div>
-      ${s.budget ? `<div style="text-align:right"><div class="small muted">Günlük plan ${fmt(s.base,{dec:0})}</div><b class="num ${dayDiff<0?'neg':'pos'}">${signed(Math.round(dayDiff))}</b></div>` : ''}</div>
+      ${s.budget ? `<div style="text-align:right"><div class="small muted">${dayPlan !== s.base ? 'Telafili plan' : 'Günlük plan'} ${fmt(dayPlan,{dec:0})}</div><b class="num ${dayDiff<0?'neg':'pos'}">${signed(Math.round(dayDiff))}</b></div>` : ''}</div>
     ${dayExps.length ? `<ul class="list" style="margin-top:6px">${dayExps.map(e => { const c = cat(e.categoryId);
       return `<li onclick="expenseForm('${e.id}')" style="cursor:pointer"><div class="ico" style="background:${c.color}22">${esc(c.icon)}</div>
       <div class="grow"><div>${esc(e.note || c.name)}${tagHTML(e)}</div><div class="sub">${esc(c.name)}</div></div><b class="num">${fmt(e.amount)}</b></li>`; }).join('')}</ul>`
@@ -989,6 +998,77 @@ function scenarioSheet(){
   if ($('#zClear')) $('#zClear').onclick = () => { if (confirm('Tüm denemeler silinsin mi?')) { D.scenario = []; save(); render(); reopen(); } };
   if ($('#zApply')) $('#zApply').onclick = scenarioApply;
 }
+/* ---------- Telafi modu ----------
+   Kasa toplamı eksideyse, açığın bu dönemin sonunda kapanması için kalan günlerde ne kadar harcanabileceğini hesaplar.
+   Mantık: dönem sonunda artan bütçe Kasa'ya aktarılır; artan ≥ açık olursa kasa sıfıra döner.
+   Kalan günlerde harcanabilecek = kalan bütçe − telafi tutarı. Kategorilere mevcut harcama paylarına göre dağıtılır
+   (sabit/hariç işaretlenen kategoriler dağıtıma girmez). */
+function setCompMode(on){ D.compMode = on; save(); render(); }
+function compPlan(s){
+  const useSc = D.compUseScenario && D.scenario.length > 0;
+  const total = useSc ? scenarioCalc().after.total : poolBalance();
+  const auto = Math.max(0, -total);
+  const manual = D.compTarget != null && D.compTargetYM === s.ym; // elle girilen tutar yalnızca o dönem geçerli
+  const T = manual ? D.compTarget : auto;
+  const R = s.remaining, days = s.daysLeft, allowed = R - T;
+  const daily = days > 0 ? allowed / days : 0;
+  // kategori payları: bu dönem (harcama yoksa önceki dönem). Hariç (sabit) kategoriler ortalamaya da girmez.
+  const inc = e => !D.compExclude.includes(e.categoryId);
+  const avg = s.daysPassed ? sum(s.exps.filter(inc)) / s.daysPassed : 0;
+  const paceLeft = R - avg * days;          // mevcut hızla dönem sonunda artan
+  let refExps = s.exps.filter(inc), refDays = s.daysPassed, refNote = '';
+  if (!sum(refExps)){ const ps = monthStats(shiftMonth(s.ym, -1)); if (!ps.untracked && sum(ps.exps.filter(inc))){ refExps = ps.exps.filter(inc); refDays = ps.dim; refNote = 'önceki dönem'; } }
+  const by = {}; refExps.forEach(e => by[e.categoryId] = (by[e.categoryId]||0) + e.amount);
+  const refTotal = sum(Object.values(by), x => x);
+  const cats = Object.entries(by).map(([id, v]) => ({c: cat(id), id, pace: refDays ? v / refDays : 0,
+    sugg: days > 0 && refTotal ? Math.max(allowed, 0) * (v / refTotal) / days : 0})).sort((a,b) => b.pace - a.pace);
+  return {total, auto, T, R, days, allowed, daily, avg, paceLeft, feasible: allowed >= 0, useSc, cats, refNote, manual};
+}
+function compCard(s, cp){
+  const SN = {pool:'💰 Gelir & birikim', carry:'📈 Bütçe artanları'};
+  const ib = incomeBalance(), cb = carryBalance();
+  let h = `<div class="card" style="border:1px solid var(--accent)"><h2>🎯 Telafi planı<button class="link" onclick="compTargetForm()">Tutar ${fmt(cp.T)} ✎</button></h2>`;
+  h += `<div class="kv"><span>Toplam kasa${cp.useSc ? ' (senaryo sonrası)' : ''}</span><b class="num ${cp.total<0?'neg':''}">${fmt(cp.total)}</b></div>
+    ${cp.useSc ? '' : `<div class="kv small muted" style="padding:0"><span>${SN.pool} ${fmt(ib)} · ${SN.carry} ${fmt(cb)}</span></div>`}
+    ${D.scenario.length ? `<label style="display:flex;align-items:center;gap:8px;color:var(--text);margin:8px 0 0"><input type="checkbox" style="width:auto" ${cp.useSc?'checked':''} onchange="D.compUseScenario=this.checked;save();render()"> Senaryo sonrasını kullan (${D.scenario.length} deneme)</label>` : ''}`;
+  if (!(cp.T > 0)){
+    h += `<div class="empty" style="padding:14px 4px">${cp.manual ? 'Telafi tutarı 0.' : 'Toplam kasa ekside değil, telafi gerekmiyor. 🎉'}
+      <div class="small" style="margin-top:6px">Yine de bu dönem ekstra biriktirmek istersen "Tutar ✎" ile hedef bir tutar gir.</div></div></div>`;
+    return h;
+  }
+  h += `<div class="small muted" style="margin:10px 0 2px">Kalan ${cp.days} günde harcayabileceğin</div>
+    <div class="big ${cp.allowed<0?'neg':''}">${fmt(Math.max(cp.allowed, 0))}</div>
+    <div class="grid2" style="margin-top:10px">
+      <div class="stat"><div class="l">Telafili günlük limit</div><div class="v num">${fmt(Math.max(cp.daily, 0))}</div><div class="s">Normalde ${fmt(Math.max(s.daily,0))}</div></div>
+      <div class="stat"><div class="l">Günlük azaltman gereken</div><div class="v num ${cp.avg - cp.daily > 0 ? 'neg' : 'pos'}">${fmt(Math.max(0, cp.avg - Math.max(cp.daily,0)))}</div><div class="s">Ortalaman ${fmt(cp.avg)}/gün${D.compExclude.length ? ' (hariçler olmadan)' : ''}</div></div></div>`;
+  if (!cp.feasible) h += `<div class="small neg" style="margin-top:10px">⚠️ Bu dönemin kalan bütçesi (${fmt(cp.R)}) yetmiyor. Hiç harcamasan bile ${fmt(cp.T - Math.max(cp.R,0))} açık kalır; bunu sonraki dönemlerde ayırman gerekir.</div>`;
+  else {
+    const gap = cp.T - cp.paceLeft;
+    h += `<div class="small" style="margin-top:10px">${s.daysPassed ? (gap > 0
+      ? `Mevcut hızınla dönem sonunda ${cp.paceLeft >= 0 ? `${fmt(cp.paceLeft)} artar` : `bütçeyi <span class="neg">${fmt(-cp.paceLeft)}</span> aşarsın`}; açığı kapatmak için kalan günlerde toplam <b>${fmt(gap)}</b> daha az harcaman gerekiyor.`
+      : `<span class="pos">Mevcut hızınla zaten ${fmt(cp.paceLeft)} artıyor, açık dönem sonunda kapanır.</span>`) : ''}</div>`;
+  }
+  if (cp.cats.length && cp.days > 0){
+    h += `<div class="cmp" style="margin-top:14px"><span class="h">Kategori${cp.refNote ? ` (${cp.refNote})` : ''}</span><span class="h r">Şimdiki /gün</span><span class="h r">Önerilen /gün</span>
+      ${cp.cats.map(x => `<span onclick="compToggle('${x.id}')" style="cursor:pointer">${esc(x.c.icon)} ${esc(x.c.name)}</span>
+        <span class="num r muted">${fmt(x.pace,{dec:0})}</span><b class="num r ${x.sugg < x.pace ? 'neg' : 'pos'}">${fmt(x.sugg,{dec:0})}</b>`).join('')}</div>
+      <div class="small muted" style="margin-top:6px">Öneri, harcamalarının bu dönemki paylarına göre dağıtılır. Kira gibi kısılamayan sabit bir kategoriye dokunarak hesaptan çıkar.</div>`;
+  }
+  const ex = D.compExclude.map(id => D.categories.find(c => c.id === id)).filter(Boolean);
+  if (ex.length) h += `<div class="chips" style="margin-top:8px">${ex.map(c => `<button class="chip" onclick="compToggle('${c.id}')">${esc(c.icon)} ${esc(c.name)} · hariç ✕</button>`).join('')}</div>`;
+  return h + `</div>`;
+}
+function compToggle(id){ const i = D.compExclude.indexOf(id); if (i >= 0) D.compExclude.splice(i, 1); else D.compExclude.push(id); save(); render(); }
+function compTargetForm(){
+  const cp = compPlan(monthStats(curPeriod()));
+  openSheet(`<h3>Telafi tutarı</h3>
+    <input class="amount" id="tAmt" inputmode="decimal" placeholder="0" value="${cp.T || ''}">
+    <div class="small muted" style="margin-top:8px">Otomatik: kasa açığı (${fmt(cp.auto)}). Farklı bir tutar girersen bu dönem o kadarını ayırmaya göre hesaplanır.</div>
+    <div class="actions"><button class="btn" id="tSave">Kaydet</button><button class="btn sec" id="tAuto">Otomatiğe dön</button><button class="btn sec" onclick="closeSheet()">Vazgeç</button></div>`);
+  $('#tSave').onclick = () => { const v = parseAmt($('#tAmt').value || '0'); if (isNaN(v) || v < 0) return toast('Geçerli bir tutar gir'); D.compTarget = v; D.compTargetYM = curPeriod(); save(); closeSheet(); render(); };
+  $('#tAuto').onclick = () => { D.compTarget = null; save(); closeSheet(); render(); };
+}
+
 function scenarioDel(id){ D.scenario = D.scenario.filter(x => x.id !== id); save(); render(); scenarioSheet(); }
 function scenarioApply(){
   const n = D.scenario.length;
